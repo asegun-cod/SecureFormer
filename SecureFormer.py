@@ -39,7 +39,7 @@ class SecureFormerConfig:
 # ============================================================================
 # HELPER FUNCTIONS
 # ============================================================================
-def train_tokenizer(text, vocab_size=5000, max_token_length=128, save_path="./tokenizer"):
+def train_tokenizer(text, vocab_size=5000, max_token_length=512, save_path="./tokenizer"):
     """Train a BPE tokenizer and save in HuggingFace format"""
     core_special_tokens = {
         "bos_token": "<s>",
