@@ -91,7 +91,8 @@ def prepare_data_for_llm(df, non_feature_cols=None, save_data=False):
         non_feature_cols = ["ip.src_host", "ip.dst_host"]
 
     #  Standardised null values as [NULL] special token
-    null_targets = ["", "0.0", "0", 0, 0.0, None]
+    # null_targets = ["", "0.0", "0", 0, 0.0, None]
+    null_targets = [None] # or just ignore this step and let it default to nan
     df = df.replace(null_targets, "[NULL]")
 
     if any(col in df.columns for col in non_feature_cols):
