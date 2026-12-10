@@ -10,23 +10,32 @@ from sklearn.metrics import (
     accuracy_score, classification_report, confusion_matrix,
     f1_score, precision_score, recall_score, roc_auc_score,
 )
+from sklearn.base import clone
 from sklearn.model_selection import GridSearchCV, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
 
 class ClassicalNIDS:
     """Random Forest baseline NIDS: preprocessing, training, evaluation, persistence and inference."""
 
-    def __init__(self, target_column='label', test_size=0.2, random_state=42):
+    def __init__(self, target_column='label', test_size=0.2, random_state=42, drop_duplicates=True):
         self.target_column = target_column
         self.test_size = test_size
         self.random_state = random_state
+        # Remove exact duplicate flows before splitting, so identical rows cannot sit in both train and test
+        self.drop_duplicates = drop_duplicates
 
         self.model = None
         self.scaler = StandardScaler()
         self.label_encoder = LabelEncoder()
         self.feature_columns = None
+        # Category -> code mapping per string column, learned on the TRAIN split only.
+        # None means "legacy model" (saved before this fix): fall back to per-call encoding.
+        self.category_maps = None
 
+        # Encoded but unscaled train features, kept so CV / tuning can re-fit the scaler per fold
+        self._X_train_unscaled = None
         self.X_train = self.X_test = self.y_train = self.y_test = None
         self.y_pred = self.y_pred_proba = None
 
@@ -36,12 +45,52 @@ class ClassicalNIDS:
         return self.label_encoder.classes_
 
     @staticmethod
-    def _encode_categoricals(X):
-        """Label-encode string columns (encoder fitted per call, as in the original pipeline)."""
+    def _fit_category_maps(X):
+        """Learn a category -> code mapping for each string column (call on TRAIN data only)"""
+        return {col: {cat: code for code, cat in enumerate(sorted(X[col].astype(str).unique()))}
+                for col in X.select_dtypes(include='object').columns}
+
+    def _encode_categoricals(self, X):
+        """Encode string columns with the mappings learned at training time.
+        Categories never seen in training are mapped to -1."""
         X = X.copy()
+        if self.category_maps is None:
+            # Legacy models: encoder fitted per call (inconsistent codes; kept only so old .pkl files still load)
+            for col in X.select_dtypes(include='object').columns:
+                X[col] = LabelEncoder().fit_transform(X[col].astype(str))
+            return X
+        for col, mapping in self.category_maps.items():
+            if col in X.columns:
+                X[col] = X[col].astype(str).map(mapping).fillna(-1).astype(np.int64)
+        # Any remaining string column was numeric at training time -> coerce back to numbers
         for col in X.select_dtypes(include='object').columns:
-            X[col] = LabelEncoder().fit_transform(X[col].astype(str))
+            X[col] = pd.to_numeric(X[col], errors='coerce')
         return X
+
+    def _deduplicate(self, df):
+        """Drop exact duplicate rows (all features + label), keeping the first occurrence.
+        Also reports feature-identical rows that carry different labels (left in place)."""
+        n_before = len(df)
+        dup_mask = df.duplicated(keep='first')
+        removed_per_class = df.loc[dup_mask, self.target_column].value_counts().sort_index()
+        df = df.loc[~dup_mask].reset_index(drop=True)
+
+        print(f"Duplicates removed: {dup_mask.sum()} of {n_before} rows "
+              f"({dup_mask.mean() * 100:.2f}%) -> {len(df)} unique rows")
+        if len(removed_per_class):
+            print("Duplicates removed per class:")
+            print(removed_per_class.to_string())
+
+        feature_cols = [c for c in df.columns if c != self.target_column]
+        conflicts = df.duplicated(subset=feature_cols, keep=False)
+        if conflicts.any():
+            print(f"Warning: {conflicts.sum()} rows share identical features but have different labels "
+                  f"(kept; they are inherently ambiguous).")
+        return df
+
+    def _cv_pipeline(self, estimator):
+        """Scaler + model, so the scaler is re-fitted inside every CV fold (no fold leakage)."""
+        return Pipeline([('scaler', StandardScaler()), ('rf', estimator)])
 
     def _require_model(self):
         if self.model is None:
@@ -49,21 +98,34 @@ class ClassicalNIDS:
 
     # --------------------------------------------------------------------- data
     def preprocess(self, df):
-        """Encode features and labels, fit the scaler and create a stratified train/test split."""
-        X = self._encode_categoricals(df.drop(columns=self.target_column))
+        """(Optionally) drop exact duplicate flows, then a stratified train/test split, then fit the categorical encoders and the scaler
+        on the train split only and apply them to both splits (Prevent data leakage)."""
+        if self.drop_duplicates:
+            df = self._deduplicate(df)
+
+        X = df.drop(columns=self.target_column)
         self.feature_columns = X.columns.tolist()
         y = self.label_encoder.fit_transform(df[self.target_column])
 
         print("Class distribution:")
         print(df[self.target_column].value_counts().sort_index().to_string())
 
-        X_scaled = self.scaler.fit_transform(X)
-        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
-            X_scaled, y,
+        X_train_raw, X_test_raw, self.y_train, self.y_test = train_test_split(
+            X, y,
             test_size=self.test_size,
             random_state=self.random_state,
             stratify=y,
         )
+
+        # Fit on train only, then apply to train and test
+        self.category_maps = self._fit_category_maps(X_train_raw)
+        X_train_enc = self._encode_categoricals(X_train_raw)
+        X_test_enc = self._encode_categoricals(X_test_raw)
+
+        self.scaler = StandardScaler()
+        self.X_train = self.scaler.fit_transform(X_train_enc)
+        self.X_test = self.scaler.transform(X_test_enc)
+        self._X_train_unscaled = X_train_enc.to_numpy()
         print(f"Train: {self.X_train.shape} | Test: {self.X_test.shape} | "
               f"Features: {len(self.feature_columns)}")
         return self
@@ -90,27 +152,36 @@ class ClassicalNIDS:
         return self
 
     def tune(self, param_grid=None, cv=3):
-        """Grid search on the train split; keeps the best estimator."""
+        """Grid search on the train split only; the scaler is re-fitted inside each fold.
+        param_grid uses plain RandomForest parameter names, as before."""
+        if self._X_train_unscaled is None:
+            raise RuntimeError("Run preprocess() first.")
         param_grid = param_grid or {
             'n_estimators': [50, 100, 200],
             'max_depth': [10, 20, 30, None],
             'min_samples_leaf': [1, 2, 4],
         }
         search = GridSearchCV(
-            RandomForestClassifier(random_state=self.random_state, n_jobs=-1),
-            param_grid=param_grid, cv=cv, n_jobs=-1, verbose=2, scoring='f1_weighted',
-        ).fit(self.X_train, self.y_train)
-        print(f"Best parameters: {search.best_params_} | Best CV score: {search.best_score_:.4f}")
-        self.model = search.best_estimator_
-        return search.best_params_
+            self._cv_pipeline(RandomForestClassifier(random_state=self.random_state, n_jobs=-1)),
+            param_grid={f'rf__{k}': v for k, v in param_grid.items()},
+            cv=cv, n_jobs=-1, verbose=2, scoring='f1_weighted',
+        ).fit(self._X_train_unscaled, self.y_train)
+        best_params = {k.removeprefix('rf__'): v for k, v in search.best_params_.items()}
+        print(f"Best parameters: {best_params} | Best CV score: {search.best_score_:.4f}")
+        # The refit pipeline's scaler was fitted on the full train split, i.e. it equals self.scaler,
+        # so the bare RF works with self.X_train / self.X_test / transform().
+        self.model = search.best_estimator_.named_steps['rf']
+        return best_params
 
     def cross_validate(self, cv=5):
-        """k-fold accuracy on the full (train + test) data."""
+        """k-fold accuracy on the TRAIN split only (the test split stays unseen).
+        The scaler is re-fitted inside every fold."""
         self._require_model()
+        if self._X_train_unscaled is None:
+            raise RuntimeError("Run preprocess() first.")
         scores = cross_val_score(
-            self.model,
-            np.vstack([self.X_train, self.X_test]),
-            np.concatenate([self.y_train, self.y_test]),
+            self._cv_pipeline(clone(self.model)),
+            self._X_train_unscaled, self.y_train,
             cv=cv, scoring='accuracy', n_jobs=-1,
         )
         print(f"CV scores: {scores}")
@@ -253,6 +324,7 @@ class ClassicalNIDS:
             'label_encoder': self.label_encoder,
             'feature_columns': self.feature_columns,
             'target_column': self.target_column,
+            'category_maps': self.category_maps,
         }, filepath)
         print(f"Model saved to {filepath}")
 
@@ -264,6 +336,9 @@ class ClassicalNIDS:
         nids.scaler = saved['scaler']
         nids.label_encoder = saved['label_encoder']
         nids.feature_columns = saved['feature_columns']
+        nids.category_maps = saved.get('category_maps')  # None for models saved before the leakage fix
+        if nids.category_maps is None:
+            print("Warning: legacy model without stored category mappings; retrain to get consistent encoding.")
         print(f"Model loaded from {filepath} | classes: {list(nids.classes_)}")
         return nids
 
@@ -281,16 +356,16 @@ def read_flows(path, columns=None, label='label', exclude_labels=None, nrows=Non
         df = df[~df[label].isin(exclude_labels)].reset_index(drop=True)
     return df
 
-def train_and_evaluate(df, model_path=None, importance_top_n=15, cv=None, **rf_params):
+def train_and_evaluate(df, model_path=None, importance_top_n=15, cv=None, save_cm_path=None, save_fi_path = None, **rf_params):
     """Preprocess -> train -> evaluate -> plot -> save. Returns (nids, metrics)."""
     nids = ClassicalNIDS().preprocess(df)
     nids.train(**rf_params)
     metrics = nids.evaluate()
     if cv:
         nids.cross_validate(cv=cv)
-    nids.plot_confusion_matrix(save_path='confusion_matrix.png')
+    nids.plot_confusion_matrix(save_path=save_cm_path)
     if importance_top_n:
-        nids.plot_feature_importance(top_n=importance_top_n, save_path='feature_importance.png')
+        nids.plot_feature_importance(top_n=importance_top_n, save_path=save_fi_path)
     if model_path:
         nids.save_model(model_path)
     return nids, metrics
